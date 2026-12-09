@@ -3,7 +3,7 @@ import {
   credentialsPath,
   getFirebaseConfig,
   saveCredentials,
-} from "./firebase.js";
+} from "./local-auth.js";
 
 const token = process.argv[2]?.trim() || process.env.PROFECTUS_FIREBASE_REFRESH_TOKEN?.trim();
 

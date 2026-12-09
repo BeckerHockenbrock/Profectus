@@ -3,19 +3,27 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "files": ["src"],
+  "exports": {
+    "./remote": {
+      "types": "./src/remote.d.ts",
+      "default": "./src/remote.js"
+    }
+  },
   "bin": {
     "profectus-mcp": "./src/index.js"
   },
   "scripts": {
     "start": "node src/index.js",
     "login": "node src/login.js",
+    "test": "node --test",
     "typecheck": "tsc --noEmit"
   },
   "engines": {
     "node": ">=22.13.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1"
+    "@modelcontextprotocol/sdk": "^1.32.2"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

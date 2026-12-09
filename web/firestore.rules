@@ -54,6 +54,20 @@ service cloud.firestore {
         && data.updatedBy in ['bot', 'user'];
     }
 
+    // A redeemed OAuth code leaves only a hash and a TTL timestamp.
+    function isValidMcpCodeMarker(codeId, data) {
+      return codeId.matches('^[0-9a-f]{64}$')
+        && data.keys().hasOnly(['expiresAt'])
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(15, 'm');
+    }
+
+    match /users/{accountId}/mcpOAuthCodes/{codeId} {
+      allow create: if ownsAccount(accountId)
+        && isValidMcpCodeMarker(codeId, request.resource.data);
+    }
+
     match /users/{accountId}/quests/{questId} {
       allow read, delete: if ownsAccount(accountId);
       allow create: if ownsAccount(accountId)

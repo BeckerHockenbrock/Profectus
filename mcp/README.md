@@ -1,17 +1,19 @@
 # Profectus MCP
 
-Thin MCP server for Grok (or any MCP client). It signs in as a **Profectus user** and reads/writes that user's brief + quests through Firestore security rules. No shared bot API key, no single-owner account.
+Profectus offers local stdio for Grok and remote Streamable HTTP for ChatGPT and other OAuth-capable MCP clients. Both transports use the same tools and Firestore operations. Firestore authorizes each operation with the signed-in user's Firebase ID token and the existing owner rules.
 
 ## Tools
 
-| Tool | Purpose |
-| --- | --- |
-| `get_brief` | Read the signed-in user's brief for a date |
-| `set_brief` | Write that user's brief (`body` required, optional `title` / `date`) |
-| `list_quests` | List that user's quests |
-| `create_quest` | Create a quest for that user |
+| Tool | Purpose | Remote scope |
+| --- | --- | --- |
+| `get_brief` | Read the signed-in user's brief for a date | `profectus:read` |
+| `set_brief` | Write or replace that user's brief (`body` required, optional `title` / `date`) | `profectus:write` |
+| `list_quests` | List that user's quests | `profectus:read` |
+| `create_quest` | Create a quest for that user | `profectus:write` |
 
-## Per-user auth
+The read tools advertise `readOnlyHint`. `set_brief` advertises `destructiveHint` because it can replace a brief. Quest creation is additive.
+
+## Local stdio authentication
 
 1. Sign into Profectus in the browser.
 2. Open **Account → Assistant access → Copy refresh token**.
@@ -53,3 +55,65 @@ Example Cursor / Grok **command** connector:
 ```
 
 Writes go to `users/{thatUserUid}/briefs/*` and `users/{thatUserUid}/quests/*` using the user's Firebase ID token, so existing Firestore owner rules are what grant permission.
+
+## Remote deployment on Vercel
+
+The existing Next.js app can serve `/mcp` through Node.js Route Handlers. The MCP SDK serves stateless Streamable HTTP with JSON responses, so each request can run on a different Vercel instance. OAuth code redemption uses an atomic Firestore create, so it also works across instances. The remote endpoint supports the MCP SDK v1 protocol through `2025-11-25`, including the Streamable HTTP initialization flow that ChatGPT supports. [MCP SDK v1](https://ts.sdk.modelcontextprotocol.io/) · [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) · [OpenAI MCP transport support](https://developers.openai.com/plugins/build/mcp-events)
+
+1. Keep `web` as the Vercel project root and enable **Include source files outside of the Root Directory in the Build Step**. The Next.js install packs its local `file:../mcp` dependency using the checked-in npm settings. Use a stable HTTPS domain that external MCP clients can reach through Vercel Deployment Protection. [Vercel monorepos](https://vercel.com/docs/monorepos/monorepo-faq) · [Vercel Deployment Protection](https://vercel.com/docs/deployment-protection)
+2. Configure the existing `NEXT_PUBLIC_FIREBASE_*` web settings for the target Firebase project. Add the deployment hostname to Firebase Auth's authorized domains and keep Google sign-in enabled.
+3. From `web`, apply the Firestore rules with `firebase deploy --only firestore:rules --project YOUR_FIREBASE_PROJECT_ID`. Enable a Firestore TTL policy on `expiresAt` for the `mcpOAuthCodes` collection group. The marker records only a code hash and the expiration timestamp. [Firebase rules deployment](https://firebase.google.com/docs/rules/manage-deploy) · [Firestore TTL](https://firebase.google.com/docs/firestore/ttl)
+4. Set the server-only environment variables below, then deploy the Next.js app.
+
+| Variable | Value |
+| --- | --- |
+| `PROFECTUS_MCP_ORIGIN` | Canonical site origin, e.g. `https://profectus.example`, with no trailing slash |
+| `PROFECTUS_MCP_KEY` | Secret 32-byte key encoded as 64 hex characters. Generate with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Use the same key on every instance of the environment and a different key for each environment. Replacing it invalidates outstanding grants. |
+| `PROFECTUS_MCP_CLIENTS` | Optional JSON map of preregistered public clients, e.g. `{"my-client":{"name":"My MCP client","redirectUris":["https://client.example/oauth/callback"]}}` |
+
+For local development, set the MCP variables in `web/.env.local` with `PROFECTUS_MCP_ORIGIN=http://localhost:3000`, then run `npm ci` and `npm run dev` from `web`. To register a local public client, use its exact loopback callback with an explicit port. ChatGPT requires a reachable HTTPS URL for a direct connection.
+
+The resource identifier and server URL are both `https://profectus.example/mcp`. An unauthenticated request returns `401` with a `WWW-Authenticate` link to `/.well-known/oauth-protected-resource/mcp`. Authorization server metadata is at `/.well-known/oauth-authorization-server`, with endpoints at `/oauth/authorize` and `/oauth/token`. A client sends the exact resource identifier at authorization and exchange, uses authorization code with S256 PKCE, and sends the OAuth bearer token on each MCP request. [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) · [OpenAI authentication](https://developers.openai.com/plugins/build/auth)
+
+The user approves access on the Profectus site using the existing Google sign-in. Remote clients receive an opaque access token valid for up to 55 minutes, bounded by Firebase ID token expiry. Reauthorize when it expires. The OAuth flow issues no refresh token and never sends a Firebase refresh token to a remote client. Keep local Grok credentials out of Vercel and ChatGPT settings.
+
+## ChatGPT plugin configuration
+
+1. In [ChatGPT Plugins](https://chatgpt.com/plugins), select **Add custom MCP server** and set the server URL to `https://profectus.example/mcp`. Workspace policies may control access to this menu.
+2. Select OAuth. Use the **Client ID Metadata Document (CIMD)** mode if prompted. The server accepts ChatGPT's stable client ID `https://chatgpt.com/oauth/client.json` and callback `https://chatgpt.com/connector_platform_oauth_redirect`. It uses public-client PKCE with token endpoint method `none`.
+3. Create the plugin, sign in with Google when prompted, and allow the requested Profectus scopes. Review the discovered tools and test a read and a write in a test account. [OpenAI connection instructions](https://developers.openai.com/plugins/deploy/connect-chatgpt) · [ChatGPT client metadata](https://chatgpt.com/oauth/client.json)
+
+For a packaged plugin, the remote entry in `mcp.json` is:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "profectus": {
+      "type": "streamable-http",
+      "url": "https://profectus.example/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://profectus.example/oauth/authorize",
+            "tokenUrl": "https://profectus.example/oauth/token",
+            "client": { "mode": "cimd" },
+            "baseScopes": ["profectus:read", "profectus:write"]
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+[OpenAI plugin packaging](https://developers.openai.com/plugins/build/plugins) · [OpenAI authentication](https://developers.openai.com/plugins/build/auth)
+
+## Tests
+
+Run `npm test` in `mcp` for OAuth validation, parallel user isolation, MCP tool discovery, read/write tools and stdio compatibility. The suite uses a fake Firebase REST backend by default. To exercise the deployed rule definitions against the local Auth and Firestore emulators, run from `web`:
+
+```sh
+firebase emulators:exec --only auth,firestore --project demo-profectus "node --test ../mcp/test/firestore-rules.test.js"
+```

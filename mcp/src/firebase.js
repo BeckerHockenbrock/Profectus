@@ -1,110 +1,3 @@
-import { homedir } from "node:os";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-
-const CREDENTIALS_PATH =
-  process.env.PROFECTUS_CREDENTIALS_PATH ||
-  join(homedir(), ".config", "profectus", "credentials.json");
-
-function requiredEnv(name, fallbackNames = []) {
-  const names = [name, ...fallbackNames];
-  for (const key of names) {
-    const value = process.env[key]?.trim();
-    if (value) return value;
-  }
-  throw new Error(`Missing ${names.join(" or ")}.`);
-}
-
-export function getFirebaseConfig() {
-  return {
-    apiKey: requiredEnv("FIREBASE_API_KEY", ["NEXT_PUBLIC_FIREBASE_API_KEY"]),
-    projectId: requiredEnv("FIREBASE_PROJECT_ID", ["NEXT_PUBLIC_FIREBASE_PROJECT_ID"]),
-  };
-}
-
-export async function loadStoredCredentials() {
-  try {
-    const raw = await readFile(CREDENTIALS_PATH, "utf8");
-    const parsed = JSON.parse(raw);
-    if (typeof parsed.refreshToken === "string" && parsed.refreshToken) {
-      return {
-        refreshToken: parsed.refreshToken,
-        uid: typeof parsed.uid === "string" ? parsed.uid : null,
-        email: typeof parsed.email === "string" ? parsed.email : null,
-      };
-    }
-  } catch {
-    // no stored credentials
-  }
-  return null;
-}
-
-export async function saveCredentials(credentials) {
-  await mkdir(dirname(CREDENTIALS_PATH), { recursive: true });
-  await writeFile(CREDENTIALS_PATH, `${JSON.stringify(credentials, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  return CREDENTIALS_PATH;
-}
-
-export function credentialsPath() {
-  return CREDENTIALS_PATH;
-}
-
-let cachedSession = null;
-
-export async function getUserSession() {
-  if (cachedSession && cachedSession.expiresAt > Date.now() + 60_000) {
-    return cachedSession;
-  }
-
-  const { apiKey, projectId } = getFirebaseConfig();
-  const envToken = process.env.PROFECTUS_FIREBASE_REFRESH_TOKEN?.trim();
-  const stored = envToken ? null : await loadStoredCredentials();
-  const refreshToken = envToken || stored?.refreshToken;
-
-  if (!refreshToken) {
-    throw new Error(
-      `No Firebase user credentials. In Profectus → Account, copy your assistant refresh token, then run: node mcp/src/login.js <token>`,
-    );
-  }
-
-  const response = await fetch(`https://securetoken.googleapis.com/v1/token?key=${apiKey}`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-    }),
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error?.message || `Firebase token refresh failed (${response.status})`);
-  }
-
-  const session = {
-    apiKey,
-    projectId,
-    idToken: data.id_token,
-    refreshToken: data.refresh_token || refreshToken,
-    uid: data.user_id,
-    expiresAt: Date.now() + Number(data.expires_in || 3600) * 1000,
-  };
-
-  if (!envToken) {
-    await saveCredentials({
-      refreshToken: session.refreshToken,
-      uid: session.uid,
-      email: stored?.email ?? null,
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
-  cachedSession = session;
-  return session;
-}
-
 function encodeValue(value) {
   if (value === null || value === undefined) return { nullValue: null };
   if (typeof value === "string") return { stringValue: value };
@@ -162,8 +55,7 @@ function encodeFields(data) {
   return fields;
 }
 
-async function firestore(path, { method = "GET", body, query } = {}) {
-  const session = await getUserSession();
+async function firestore(session, path, { method = "GET", body, query } = {}) {
   const url = new URL(
     `https://firestore.googleapis.com/v1/projects/${session.projectId}/databases/(default)/documents/${path}`,
   );
@@ -198,15 +90,13 @@ async function firestore(path, { method = "GET", body, query } = {}) {
   return data;
 }
 
-export async function getBrief(date) {
-  const session = await getUserSession();
-  const doc = await firestore(`users/${session.uid}/briefs/${date}`);
+export async function getBrief(session, date) {
+  const doc = await firestore(session, `users/${encodeURIComponent(session.uid)}/briefs/${date}`);
   if (!doc) return { ok: true, date, brief: null, uid: session.uid };
   return { ok: true, date, brief: decodeDocument(doc), uid: session.uid };
 }
 
-export async function setBrief({ date, title = "", body }) {
-  const session = await getUserSession();
+export async function setBrief(session, { date, title = "", body }) {
   const updatedAt = Date.now();
   const payload = {
     title,
@@ -215,7 +105,7 @@ export async function setBrief({ date, title = "", body }) {
     updatedBy: "bot",
   };
 
-  const saved = await firestore(`users/${session.uid}/briefs/${date}`, {
+  const saved = await firestore(session, `users/${encodeURIComponent(session.uid)}/briefs/${date}`, {
     method: "PATCH",
     body: {
       fields: encodeFields(payload),
@@ -229,8 +119,7 @@ export async function setBrief({ date, title = "", body }) {
   };
 }
 
-export async function listQuests({ completed, limit = 50 } = {}) {
-  const session = await getUserSession();
+export async function listQuests(session, { completed, limit = 50 } = {}) {
   const pageSize = Math.min(Math.max(Number(limit) || 50, 1), 200);
 
   // Structured query keeps filtering server-side when possible.
@@ -246,7 +135,7 @@ export async function listQuests({ completed, limit = 50 } = {}) {
   }
 
   const response = await fetch(
-    `https://firestore.googleapis.com/v1/projects/${session.projectId}/databases/(default)/documents/users/${session.uid}:runQuery`,
+    `https://firestore.googleapis.com/v1/projects/${session.projectId}/databases/(default)/documents/users/${encodeURIComponent(session.uid)}:runQuery`,
     {
       method: "POST",
       headers: {
@@ -294,8 +183,7 @@ export async function listQuests({ completed, limit = 50 } = {}) {
   return { ok: true, uid: session.uid, quests };
 }
 
-export async function createQuest({ title, description = "", category = "General", dueDate = "" }) {
-  const session = await getUserSession();
+export async function createQuest(session, { title, description = "", category = "General", dueDate = "" }) {
   const cleanTitle = String(title || "").trim();
   const cleanCategory = String(category || "General").trim().slice(0, 80) || "General";
   const cleanDescription = String(description || "").trim().slice(0, 1000);
@@ -308,14 +196,14 @@ export async function createQuest({ title, description = "", category = "General
     throw new Error("dueDate must be YYYY-MM-DD or empty");
   }
 
-  const existing = await listQuests({ limit: 50 });
+  const existing = await listQuests(session, { limit: 50 });
   const minOrder = existing.quests.reduce(
     (min, quest) => Math.min(min, typeof quest.order === "number" ? quest.order : 0),
     0,
   );
   const createdAt = Date.now();
 
-  const created = await firestore(`users/${session.uid}/quests`, {
+  const created = await firestore(session, `users/${encodeURIComponent(session.uid)}/quests`, {
     method: "POST",
     body: {
       fields: encodeFields({
@@ -356,4 +244,27 @@ export function todayUtcDateId() {
 
 export function isValidDateId(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+export async function consumeAuthorizationCode(session, codeId, expiresAt) {
+  const url = new URL(
+    `https://firestore.googleapis.com/v1/projects/${session.projectId}/databases/(default)/documents/users/${encodeURIComponent(session.uid)}/mcpOAuthCodes`,
+  );
+  url.searchParams.set("documentId", codeId);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${session.idToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      fields: { expiresAt: { timestampValue: new Date(expiresAt * 1000).toISOString() } },
+    }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (response.status === 409) return false;
+  if (!response.ok) throw new Error("Could not consume the authorization code.");
+  return true;
 }
