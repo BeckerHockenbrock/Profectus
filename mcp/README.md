@@ -62,7 +62,7 @@ The existing Next.js app can serve `/mcp` through Node.js Route Handlers. The MC
 
 1. Keep `web` as the Vercel project root and enable **Include source files outside of the Root Directory in the Build Step**. The Next.js install packs its local `file:../mcp` dependency using the checked-in npm settings. Use a stable HTTPS domain that external MCP clients can reach through Vercel Deployment Protection. [Vercel monorepos](https://vercel.com/docs/monorepos/monorepo-faq) · [Vercel Deployment Protection](https://vercel.com/docs/deployment-protection)
 2. Configure the existing `NEXT_PUBLIC_FIREBASE_*` web settings for the target Firebase project. Add the deployment hostname to Firebase Auth's authorized domains and keep Google sign-in enabled.
-3. From `web`, apply the Firestore rules with `firebase deploy --only firestore:rules --project YOUR_FIREBASE_PROJECT_ID`. Enable a Firestore TTL policy on `expiresAt` for the `mcpOAuthCodes` collection group. The marker records only a code hash and the expiration timestamp. [Firebase rules deployment](https://firebase.google.com/docs/rules/manage-deploy) · [Firestore TTL](https://firebase.google.com/docs/firestore/ttl)
+3. From `web`, apply the Firestore rules with `firebase deploy --only firestore:rules --project YOUR_FIREBASE_PROJECT_ID`. A Vercel deployment does not publish Firebase rules. OAuth code exchange requires the owner-only create rule for `users/{uid}/mcpOAuthCodes/{codeId}`. Enable a Firestore TTL policy on `expiresAt` for the `mcpOAuthCodes` collection group. The marker records only a code hash and the expiration timestamp. [Firebase rules deployment](https://firebase.google.com/docs/rules/manage-deploy) · [Firestore TTL](https://firebase.google.com/docs/firestore/ttl)
 4. Set the server-only environment variables below, then deploy the Next.js app.
 
 | Variable | Value |
@@ -110,10 +110,18 @@ For a packaged plugin, the remote entry in `mcp.json` is:
 
 [OpenAI plugin packaging](https://developers.openai.com/plugins/build/plugins) · [OpenAI authentication](https://developers.openai.com/plugins/build/auth)
 
+### Diagnosing a connection
+
+Filter Vercel runtime logs for `profectus_mcp_oauth`. The `trace` field correlates a consent request with Firebase verification, the callback, token exchange, and authenticated MCP initialization. Logs use fixed stage and outcome labels, and exclude credentials, tokens, codes, cookies, and account details.
+
+- If the flow stops before `approval_received`, check the consent page and any Google sign-in prompt.
+- If `token_exchange` logs `firestore_marker_permission_denied`, verify that the code-redemption rule is published in the same Firebase project the app uses.
+- If ChatGPT reaches the server with an expired bearer token, reconnect to authorize a new session. Refresh tokens are optional in the initial OAuth code exchange. [OAuth 2.0 token response](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1)
+
 ## Tests
 
-Run `npm test` in `mcp` for OAuth validation, parallel user isolation, MCP tool discovery, read/write tools and stdio compatibility. The suite uses a fake Firebase REST backend by default. To exercise the deployed rule definitions against the local Auth and Firestore emulators, run from `web`:
+Run `npm test` in `mcp` for OAuth validation, parallel user isolation, MCP tool discovery, read/write tools and stdio compatibility. The suite uses a fake Firebase REST backend by default. To reproduce code exchange against the prior and current Firestore rules, test the complete path with both emulators using the command below from `web`:
 
 ```sh
-firebase emulators:exec --only auth,firestore --project demo-profectus "node --test ../mcp/test/firestore-rules.test.js"
+firebase emulators:exec --only auth,firestore --project demo-profectus "npm --prefix ../mcp test"
 ```

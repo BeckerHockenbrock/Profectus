@@ -33,9 +33,11 @@ export function useAuthUser() {
   const signIn = async () => {
     setAuthError("");
     try {
-      await signInWithPopup(getFirebaseAuth(), new GoogleAuthProvider());
+      const credential = await signInWithPopup(getFirebaseAuth(), new GoogleAuthProvider());
+      return credential.user;
     } catch {
       setAuthError("Google sign-in did not start. Try again.");
+      return null;
     }
   };
 

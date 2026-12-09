@@ -1,18 +1,29 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { getFirebaseConfig } from "./firebase-config.js";
 import { createOAuth } from "./oauth.js";
+import { writeOAuthDiagnostic } from "./oauth-diagnostics.js";
 import { createMcpServer } from "./server.js";
 
+const MCP_DIAGNOSTIC_METHODS = new Set(["initialize", "notifications/initialized", "tools/list", "tools/call"]);
+
 export function createRemoteHandlers(options) {
-  const oauth = createOAuth(options);
+  const { diagnostic = writeOAuthDiagnostic } = options;
+  const oauth = createOAuth({ ...options, diagnostic });
 
   async function mcp(request) {
     const origin = request.headers.get("origin");
-    if (origin && origin !== options.issuer) return new Response(null, { status: 403 });
+    if (origin && origin !== options.issuer) {
+      diagnostic({ stage: "mcp_authentication", outcome: "rejected", reason: "invalid_origin" });
+      return new Response(null, { status: 403 });
+    }
 
     const authorization = request.headers.get("authorization");
     const session = await oauth.authenticate(authorization);
     if (!session) {
+      diagnostic({
+        stage: "mcp_authentication", outcome: "challenged",
+        reason: authorization ? "invalid_token" : "missing_token",
+      });
       return new Response(null, {
         status: 401,
         headers: {
@@ -30,7 +41,17 @@ export function createRemoteHandlers(options) {
     const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
     try {
       await server.connect(transport);
+      const handleMessage = transport.onmessage;
+      let mcpMethod;
+      transport.onmessage = (message, extra) => {
+        if (MCP_DIAGNOSTIC_METHODS.has(message.method)) mcpMethod = message.method;
+        handleMessage?.(message, extra);
+      };
       const response = await transport.handleRequest(request);
+      diagnostic({
+        stage: "mcp_request", outcome: "handled", method: mcpMethod,
+        status: response.status, trace: session.trace,
+      });
       response.headers.set("Cache-Control", "no-store");
       return response;
     } finally {
@@ -83,6 +104,7 @@ export async function handleRemoteRequest(handler, request) {
     }
     return await handlers[handler](request);
   } catch {
+    writeOAuthDiagnostic({ stage: "remote_handler", outcome: "failed", handler });
     return Response.json({ error: "temporarily_unavailable" }, {
       status: 503, headers: { "Cache-Control": "no-store" },
     });

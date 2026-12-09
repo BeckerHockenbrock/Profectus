@@ -264,7 +264,8 @@ export async function consumeAuthorizationCode(session, codeId, expiresAt) {
     signal: AbortSignal.timeout(10_000),
   });
 
-  if (response.status === 409) return false;
-  if (!response.ok) throw new Error("Could not consume the authorization code.");
-  return true;
+  if (response.ok) return "created";
+  if (response.status === 409) return "already_used";
+  if (response.status === 403) return "permission_denied";
+  return "unavailable";
 }

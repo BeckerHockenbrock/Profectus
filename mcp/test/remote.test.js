@@ -17,8 +17,10 @@ const date = "2026-12-09";
 
 function setup(t) {
   let time = Date.parse("2026-12-09T00:00:00Z");
+  const events = [];
   const options = {
     issuer, key: Buffer.alloc(32, 42), clock: () => time,
+    diagnostic: (event) => events.push(event),
     firebaseConfig: { projectId: "demo-profectus", apiKey: "test-key" },
     clients: { inspector: { name: "Inspector", redirectUris: ["http://127.0.0.1:6274/oauth/callback"] } },
   };
@@ -133,7 +135,7 @@ function setup(t) {
   }
 
   return {
-    options, handlers, start, consentRequest, getCode, exchange, accessToken, accounts, firestoreRequests,
+    options, handlers, start, consentRequest, getCode, exchange, accessToken, accounts, firestoreRequests, events,
     advance: (seconds) => { time += seconds * 1000; },
   };
 }
@@ -206,7 +208,7 @@ test("discovers OAuth, challenges missing or invalid credentials and rejects oth
 });
 
 test("binds consent, issuer, resource, client, redirect and PKCE and consumes each code once", async (t) => {
-  const { handlers, start, getCode, exchange, consentRequest, options, accounts } = setup(t);
+  const { handlers, start, getCode, exchange, consentRequest, options, accounts, events } = setup(t);
   assert.equal((await start({ client_id: "https://unregistered.example/client.json" })).status, 400);
   assert.equal((await start({ redirect_uri: `${redirectUri}?other=true` })).status, 400);
   assert.equal((await start({ client_id: "inspector", redirect_uri: "http://127.0.0.1:6274/oauth/callback" })).status, 303);
@@ -220,6 +222,12 @@ test("binds consent, issuer, resource, client, redirect and PKCE and consumes ea
   const cookie = cookieHeader.split(";")[0];
   const details = await handlers.authorize(new Request(`${oauthEndpoint}?flow=${flow}`, { headers: { cookie } }));
   assert.equal((await details.json()).clientName, "ChatGPT");
+  assert.equal((await handlers.completeConsent(consentRequest(flow, cookie, {
+    event: "google_sign_in_started",
+  }))).status, 204);
+  assert.equal((await handlers.completeConsent(consentRequest(flow, cookie, {
+    event: "attacker-controlled-log-input",
+  }))).status, 400);
   assert.equal((await handlers.completeConsent(consentRequest(flow, "", { decision: "deny" }))).status, 400);
   assert.equal((await handlers.completeConsent(consentRequest(flow, cookie, { decision: "deny" }, "https://other.example"))).status, 403);
   const forgedIdentity = accounts.get("alice").idToken.replace("test-signature", "forged");
@@ -248,6 +256,14 @@ test("binds consent, issuer, resource, client, redirect and PKCE and consumes ea
     exchange(code, {}, createRemoteHandlers(options)),
   ]);
   assert.deepEqual(concurrent.map((response) => response.status).sort(), [200, 400]);
+  const serializedLogs = JSON.stringify(events);
+  for (const privateValue of [flow, cookie, code, verifier, "original-state", forgedIdentity, "attacker-controlled-log-input"]) {
+    assert(!serializedLogs.includes(privateValue));
+  }
+  const callbackEvent = events.find((event) => event.stage === "callback" && event.reason === "authorization_code");
+  const exchangeEvent = events.find((event) => event.outcome === "access_token_issued");
+  assert.match(callbackEvent.trace, /^[\da-f]{16}$/);
+  assert.equal(exchangeEvent.trace, callbackEvent.trace);
 });
 
 test("checks expiry, audience, integrity and active Firebase identity", async (t) => {
@@ -273,7 +289,7 @@ test("checks expiry, audience, integrity and active Firebase identity", async (t
 });
 
 test("lists annotated tools and isolates concurrent brief and quest calls by verified identity", async (t) => {
-  const { handlers, accessToken, firestoreRequests } = setup(t);
+  const { handlers, accessToken, firestoreRequests, events } = setup(t);
   const [aliceToken, bobToken] = await Promise.all([
     accessToken("alice"),
     accessToken("bob", { scope: "profectus:read" }),
@@ -306,6 +322,9 @@ test("lists annotated tools and isolates concurrent brief and quest calls by ver
   const [aliceQuests, bobQuests] = await Promise.all([call(alice, "list_quests"), call(bob, "list_quests")]);
   assert.equal(readResult(aliceQuests).quests[0].title, "Alice's quest");
   assert.deepEqual(readResult(bobQuests).quests, []);
+  const initialize = events.find((event) => event.stage === "mcp_request" && event.method === "initialize");
+  assert.match(initialize.trace, /^[\da-f]{16}$/);
+  assert.equal(initialize.status, 200);
 });
 
 test("preserves stdio discovery without remote OAuth metadata", async (t) => {
