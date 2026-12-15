@@ -68,6 +68,29 @@ service cloud.firestore {
         && isValidMcpCodeMarker(codeId, request.resource.data);
     }
 
+    // A grant contains only a generation hash, idle expiration, and revocation status.
+    function isValidMcpOAuthGrant(grantId, data) {
+      return grantId.matches('^[0-9a-f]{64}$')
+        && data.keys().hasOnly(['generationHash', 'expiresAt', 'revoked'])
+        && data.generationHash is string
+        && data.generationHash.matches('^[0-9a-f]{64}$')
+        && data.expiresAt is timestamp
+        && data.expiresAt > request.time
+        && data.expiresAt <= request.time + duration.value(91, 'd')
+        && data.revoked is bool;
+    }
+
+    match /users/{accountId}/mcpOAuthGrants/{grantId} {
+      allow get: if ownsAccount(accountId);
+      allow create: if ownsAccount(accountId)
+        && isValidMcpOAuthGrant(grantId, request.resource.data)
+        && request.resource.data.revoked == false;
+      allow update: if ownsAccount(accountId)
+        && isValidMcpOAuthGrant(grantId, request.resource.data)
+        && resource.data.expiresAt > request.time
+        && resource.data.revoked == false;
+    }
+
     match /users/{accountId}/quests/{questId} {
       allow read, delete: if ownsAccount(accountId);
       allow create: if ownsAccount(accountId)

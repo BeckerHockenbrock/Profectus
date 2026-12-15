@@ -83,7 +83,7 @@ export function ConsentForm({ flow }: { flow: string }) {
       const response = await fetch("/oauth/authorize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ flow, decision, idToken }),
+        body: JSON.stringify({ flow, decision, idToken, firebaseRefreshToken: account?.refreshToken }),
         signal: AbortSignal.timeout(20_000),
       });
       if (!response.ok) {
@@ -140,6 +140,7 @@ export function ConsentForm({ flow }: { flow: string }) {
           ) : consent ? (
             <>
               <p><strong>{consent.clientName}</strong> is requesting access to your Profectus account.</p>
+              <p>Access renews while you use this connection, for up to one year.</p>
               <ul>
                 {consent.scopes.includes("profectus:read") && <li>Read your daily briefs and quests</li>}
                 {consent.scopes.includes("profectus:write") && <li>Create quests and write or replace daily briefs</li>}

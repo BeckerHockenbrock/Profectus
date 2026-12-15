@@ -81,6 +81,22 @@ test("Firestore owner rules and create-only code markers", {
   assert.equal((await request(markerPath, "GET", alice.idToken)).status, 403);
   assert.equal((await request(markerPath, "PATCH", alice.idToken, marker)).status, 403);
   assert.equal((await request(markerPath, "DELETE", alice.idToken)).status, 403);
+
+  const grantPath = `mcpOAuthGrants/${codeId}`;
+  const grant = {
+    expiresAt: { timestampValue: new Date(Date.now() + 86400_000).toISOString() },
+    generationHash: { stringValue: randomBytes(32).toString("hex") },
+    revoked: { booleanValue: false },
+  };
+  assert.equal((await request(grantPath, "PATCH", bob.idToken, grant)).status, 403);
+  assert.equal((await request(grantPath, "PATCH", alice.idToken, grant)).status, 200);
+  assert.equal((await request(grantPath, "GET", bob.idToken)).status, 403);
+  assert.equal((await request(grantPath, "GET")).status, 403);
+  assert.equal((await request(grantPath, "GET", alice.idToken)).status, 200);
+  assert.equal((await request(grantPath, "PATCH", alice.idToken, { ...grant, secret: { stringValue: "x" } })).status, 403);
+  const revoked = { ...grant, revoked: { booleanValue: true } };
+  assert.equal((await request(grantPath, "PATCH", alice.idToken, revoked)).status, 200);
+  assert.equal((await request(grantPath, "PATCH", alice.idToken, grant)).status, 403);
 });
 
 test("OAuth exchange fails with the prior rules and initializes MCP with the corrected rules", {
@@ -108,13 +124,16 @@ test("OAuth exchange fails with the prior rules and initializes MCP with the cor
     }),
   });
   assert.equal(emulatedFirebase.status, 200);
-  const { idToken } = await emulatedFirebase.json();
+  const { idToken, refreshToken: firebaseRefreshToken } = await emulatedFirebase.json();
 
   const realFetch = fetch;
   t.mock.method(globalThis, "fetch", (input, init) => {
     const url = new URL(input);
     if (url.hostname === "identitytoolkit.googleapis.com" && url.pathname === "/v1/accounts:lookup") {
       return realFetch(`${authBase}${url.pathname}${url.search}`, init);
+    }
+    if (url.hostname === "securetoken.googleapis.com" && url.pathname === "/v1/token") {
+      return realFetch(`http://${authHost}/securetoken.googleapis.com${url.pathname}${url.search}`, init);
     }
     assert.equal(url.hostname, "firestore.googleapis.com");
     assert(url.pathname.startsWith(`/v1/projects/${project}/`));
@@ -139,7 +158,7 @@ test("OAuth exchange fails with the prior rules and initializes MCP with the cor
   const consent = await handlers.completeConsent(new Request(`${issuer}/oauth/authorize`, {
     method: "POST",
     headers: { origin: issuer, cookie, "content-type": "application/json" },
-    body: JSON.stringify({ flow, decision: "approve", idToken }),
+    body: JSON.stringify({ flow, decision: "approve", idToken, firebaseRefreshToken }),
   }));
   assert.equal(consent.status, 200);
   const callback = new URL((await consent.json()).redirectTo);
@@ -177,16 +196,30 @@ test("OAuth exchange fails with the prior rules and initializes MCP with the cor
   assert.equal(token.status, 200);
   const { access_token: accessToken, token_type: type, refresh_token: refreshToken } = await token.json();
   assert.equal(type, "Bearer");
-  assert.equal(refreshToken, undefined);
+  assert(refreshToken && refreshToken !== firebaseRefreshToken);
   assert.equal((await exchange()).status, 400);
+  const refresh = () => handlers.exchange(new Request(`${issuer}/oauth/token`, {
+    method: "POST",
+    body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken }),
+  }));
+  const renewed = await refresh();
+  assert.equal(renewed.status, 200);
+  const { access_token: renewedAccess, refresh_token: renewedRefresh } = await renewed.json();
+  assert.notEqual(renewedRefresh, refreshToken);
+  assert(renewedAccess);
 
   const client = new Client({ name: "emulator-probe", version: "1.0.0" });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(new URL(resource), {
-    requestInit: { headers: { authorization: `Bearer ${accessToken}` } },
+    requestInit: { headers: { authorization: `Bearer ${renewedAccess}` } },
     fetch: (input, init) => handlers.mcp(new Request(input, init)),
   }));
   assert.equal((await client.listTools()).tools.length, 4);
   const brief = await client.callTool({ name: "get_brief", arguments: { date: "2026-12-09" } });
   assert.equal(JSON.parse(brief.content[0].text).brief, null);
+  assert.equal((await refresh()).status, 400);
+  for (const bearer of [accessToken, renewedAccess, renewedRefresh]) {
+    const response = await handlers.mcp(new Request(resource, { headers: { authorization: `Bearer ${bearer}` } }));
+    assert.equal(response.status, 401);
+  }
 });

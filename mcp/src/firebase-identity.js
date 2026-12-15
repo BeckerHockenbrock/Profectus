@@ -35,5 +35,25 @@ export async function verifyFirebaseSession(idToken, { projectId, apiKey }, now)
   const account = data.users?.[0];
   if (account?.localId !== claims.sub || account.disabled
       || claims.auth_time < Number(account.validSince ?? 0)) return null;
-  return { projectId, idToken, uid: account.localId, expiresAt: claims.exp };
+  return { projectId, idToken, uid: account.localId, expiresAt: claims.exp, authTime: claims.auth_time };
+}
+
+export async function refreshFirebaseSession(refreshToken, config, now) {
+  if (typeof refreshToken !== "string" || refreshToken.length === 0 || refreshToken.length > 4096) return null;
+  const url = new URL("https://securetoken.googleapis.com/v1/token");
+  url.searchParams.set("key", config.apiKey);
+  const response = await fetch(url, {
+    method: "POST",
+    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    const invalidGrant = ["TOKEN_EXPIRED", "USER_DISABLED", "USER_NOT_FOUND", "INVALID_REFRESH_TOKEN", "INVALID_GRANT", "PROJECT_NUMBER_MISMATCH"];
+    if (invalidGrant.includes(data.error?.message)) return null;
+    throw new Error("Firebase Auth could not renew the session.");
+  }
+  const session = await verifyFirebaseSession(data.id_token, config, now);
+  return session && { ...session, firebaseRefreshToken: data.refresh_token || refreshToken };
 }

@@ -62,7 +62,7 @@ The existing Next.js app can serve `/mcp` through Node.js Route Handlers. The MC
 
 1. Keep `web` as the Vercel project root and enable **Include source files outside of the Root Directory in the Build Step**. The Next.js install packs its local `file:../mcp` dependency using the checked-in npm settings. Use a stable HTTPS domain that external MCP clients can reach through Vercel Deployment Protection. [Vercel monorepos](https://vercel.com/docs/monorepos/monorepo-faq) · [Vercel Deployment Protection](https://vercel.com/docs/deployment-protection)
 2. Configure the existing `NEXT_PUBLIC_FIREBASE_*` web settings for the target Firebase project. Add the deployment hostname to Firebase Auth's authorized domains and keep Google sign-in enabled.
-3. From `web`, apply the Firestore rules with `firebase deploy --only firestore:rules --project YOUR_FIREBASE_PROJECT_ID`. A Vercel deployment does not publish Firebase rules. OAuth code exchange requires the owner-only create rule for `users/{uid}/mcpOAuthCodes/{codeId}`. Enable a Firestore TTL policy on `expiresAt` for the `mcpOAuthCodes` collection group. The marker records only a code hash and the expiration timestamp. [Firebase rules deployment](https://firebase.google.com/docs/rules/manage-deploy) · [Firestore TTL](https://firebase.google.com/docs/firestore/ttl)
+3. From `web`, apply the Firestore rules with `firebase deploy --only firestore:rules --project YOUR_FIREBASE_PROJECT_ID`. A Vercel deployment does not publish Firebase rules. OAuth requires the owner-only rules for `mcpOAuthCodes` and `mcpOAuthGrants` under each user's document. Enable a Firestore TTL policy on `expiresAt` for both collection groups to clean up expired markers and grants. These records contain hashes, timestamps, and revocation state. [Firebase rules deployment](https://firebase.google.com/docs/rules/manage-deploy) · [Firestore TTL](https://firebase.google.com/docs/firestore/ttl)
 4. Set the server-only environment variables below, then deploy the Next.js app.
 
 | Variable | Value |
@@ -75,7 +75,7 @@ For local development, set the MCP variables in `web/.env.local` with `PROFECTUS
 
 The resource identifier and server URL are both `https://profectus.example/mcp`. An unauthenticated request returns `401` with a `WWW-Authenticate` link to `/.well-known/oauth-protected-resource/mcp`. Authorization server metadata is at `/.well-known/oauth-authorization-server`, with endpoints at `/oauth/authorize` and `/oauth/token`. A client sends the exact resource identifier at authorization and exchange, uses authorization code with S256 PKCE, and sends the OAuth bearer token on each MCP request. [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) · [OpenAI authentication](https://developers.openai.com/plugins/build/auth)
 
-The user approves access on the Profectus site using the existing Google sign-in. Remote clients receive an opaque access token valid for up to 55 minutes, bounded by Firebase ID token expiry. Reauthorize when it expires. The OAuth flow issues no refresh token and never sends a Firebase refresh token to a remote client. Keep local Grok credentials out of Vercel and ChatGPT settings.
+The user approves continuing access on the Profectus site using the existing Google sign-in. Remote clients receive an access token valid for up to 55 minutes and an opaque Profectus refresh token. Each successful refresh rotates that token and resets the 90-day inactivity window. A connection lasts up to one year from approval, subject to Firebase account status and grant revocation. Firebase credentials are encrypted in Profectus tokens and are never returned in plaintext. Keep local Grok credentials out of Vercel and ChatGPT settings. Existing access-only connections need to reconnect once to receive a refresh token. [OpenAI authentication](https://developers.openai.com/plugins/build/auth) · [OAuth refresh token protection](https://www.rfc-editor.org/rfc/rfc9700.html#name-refresh-token-protection)
 
 ## ChatGPT plugin configuration
 
@@ -116,7 +116,7 @@ Filter Vercel runtime logs for `profectus_mcp_oauth`. The `trace` field correlat
 
 - If the flow stops before `approval_received`, check the consent page and any Google sign-in prompt.
 - If `token_exchange` logs `firestore_marker_permission_denied`, verify that the code-redemption rule is published in the same Firebase project the app uses.
-- If ChatGPT reaches the server with an expired bearer token, reconnect to authorize a new session. Refresh tokens are optional in the initial OAuth code exchange. [OAuth 2.0 token response](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1)
+- An expired access token can be renewed at `/oauth/token` with `grant_type=refresh_token` and the original `client_id`. The client must retain the replacement refresh token from each successful response. The `token_refresh` logs distinguish rotation from expired or revoked grants and temporary failures. An old access-only connection or a revoked grant requires a new authorization.
 
 ## Tests
 

@@ -25,18 +25,24 @@ function setup(t) {
     clients: { inspector: { name: "Inspector", redirectUris: ["http://127.0.0.1:6274/oauth/callback"] } },
   };
   const handlers = createRemoteHandlers(options);
-  const accounts = new Map(["alice", "bob"].map((uid) => {
+  function newFirebaseIdToken(uid, authTime) {
     const token = Buffer.from(JSON.stringify({
       sub: uid, aud: options.firebaseConfig.projectId,
       iss: `https://securetoken.google.com/${options.firebaseConfig.projectId}`,
-      exp: time / 1000 + 3600, auth_time: time / 1000,
+      exp: time / 1000 + 3600, auth_time: authTime,
       firebase: { sign_in_provider: "google.com" },
     })).toString("base64url");
-    return [uid, { uid, idToken: `header.${token}.test-signature`, enabled: true }];
+    return `header.${token}.test-signature`;
+  }
+  const authTime = time / 1000;
+  const accounts = new Map(["alice", "bob"].map((uid) => {
+    const idToken = newFirebaseIdToken(uid, authTime);
+    return [uid, { uid, idToken, idTokens: new Set([idToken]), refreshToken: `firebase-refresh-${uid}`, enabled: true }];
   }));
   const redeemed = new Set();
   const documents = new Map();
   const firestoreRequests = [];
+  let version = 0;
 
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
@@ -48,19 +54,48 @@ function setup(t) {
         token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
       });
     }
+    if (url.hostname === "securetoken.googleapis.com") {
+      const refreshToken = init.body.get("refresh_token");
+      const account = [...accounts.values()].find((item) => item.refreshToken === refreshToken);
+      if (!account?.enabled) {
+        return Response.json({ error: { message: "INVALID_REFRESH_TOKEN" } }, { status: 400 });
+      }
+      const idToken = newFirebaseIdToken(account.uid, authTime);
+      account.idTokens.add(idToken);
+      return Response.json({ id_token: idToken, refresh_token: refreshToken, user_id: account.uid });
+    }
     const body = init?.body ? JSON.parse(init.body) : undefined;
     if (url.hostname === "identitytoolkit.googleapis.com") {
       assert.equal(url.pathname, "/v1/accounts:lookup");
-      const account = [...accounts.values()].find((item) => item.idToken === body.idToken);
+      const account = [...accounts.values()].find((item) => item.idTokens.has(body.idToken));
       return account?.enabled ? Response.json({ users: [{ localId: account.uid }] })
         : Response.json({ error: { message: "INVALID_ID_TOKEN" } }, { status: 400 });
     }
     assert.equal(url.hostname, "firestore.googleapis.com");
+    if (url.pathname.endsWith("/documents:commit")) {
+      const [{ update, currentDocument }] = body.writes;
+      const key = update.name.split("/documents/")[1];
+      const uid = key.split("/")[1];
+      assert(accounts.get(uid).idTokens.has(init.headers.authorization.slice(7)));
+      const current = documents.get(key);
+      if (current?.updateTime !== currentDocument.updateTime) return Response.json({}, { status: 412 });
+      documents.set(key, { fields: update.fields, updateTime: String(++version) });
+      return Response.json({});
+    }
     const path = url.pathname.split("/documents/")[1];
     const [, owner, collection] = path.split("/");
     const uid = owner.replace(/:runQuery$/, "");
-    assert.equal(init.headers.authorization, `Bearer ${accounts.get(uid).idToken}`);
+    assert(accounts.get(uid).idTokens.has(init.headers.authorization.slice(7)));
     firestoreRequests.push({ path, method: init.method, body });
+    if (collection === "mcpOAuthGrants") {
+      const key = init.method === "POST" ? `${path}/${url.searchParams.get("documentId")}` : path;
+      const current = documents.get(key);
+      if (init.method === "GET") return current ? Response.json(current) : Response.json({}, { status: 404 });
+      assert.deepEqual(Object.keys(body.fields), ["generationHash", "expiresAt", "revoked"]);
+      const updated = { fields: body.fields, updateTime: String(++version) };
+      documents.set(key, updated);
+      return Response.json(updated);
+    }
     if (collection === "mcpOAuthCodes") {
       const id = `${uid}/${url.searchParams.get("documentId")}`;
       assert.deepEqual(Object.keys(body.fields), ["expiresAt"]);
@@ -105,6 +140,7 @@ function setup(t) {
     const cookie = started.headers.get("set-cookie").split(";")[0];
     const consent = await handlers.completeConsent(consentRequest(flow, cookie, {
       decision: "approve", idToken: accounts.get(uid).idToken,
+      firebaseRefreshToken: accounts.get(uid).refreshToken,
     }));
     assert.equal(consent.status, 200);
     assert.match(consent.headers.get("set-cookie"), /Max-Age=0/);
@@ -112,6 +148,7 @@ function setup(t) {
     assert.equal(callback.searchParams.get("iss"), issuer);
     assert.equal(callback.searchParams.get("state"), "original-state");
     assert(!callback.href.includes(accounts.get(uid).idToken));
+    assert(!callback.href.includes(accounts.get(uid).refreshToken));
     return callback.searchParams.get("code");
   }
 
@@ -125,17 +162,26 @@ function setup(t) {
     }));
   }
 
-  async function accessToken(uid, params) {
+  function refresh(refreshToken, params, instance = handlers) {
+    return instance.exchange(new Request(`${issuer}/oauth/token`, {
+      method: "POST",
+      body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken, ...params }),
+    }));
+  }
+
+  async function tokensFor(uid, params) {
     const response = await exchange(await getCode(uid, params));
     assert.equal(response.status, 200);
     const tokens = await response.json();
-    assert.deepEqual(Object.keys(tokens).sort(), ["access_token", "expires_in", "scope", "token_type"]);
+    assert.deepEqual(Object.keys(tokens).sort(), ["access_token", "expires_in", "refresh_token", "scope", "token_type"]);
     assert(!JSON.stringify(tokens).includes(accounts.get(uid).idToken));
-    return tokens.access_token;
+    assert(!JSON.stringify(tokens).includes(accounts.get(uid).refreshToken));
+    return tokens;
   }
 
   return {
-    options, handlers, start, consentRequest, getCode, exchange, accessToken, accounts, firestoreRequests, events,
+    options, handlers, start, consentRequest, getCode, exchange, refresh, tokensFor, accounts, firestoreRequests, events,
+    accessToken: async (uid, params) => (await tokensFor(uid, params)).access_token,
     advance: (seconds) => { time += seconds * 1000; },
   };
 }
@@ -198,6 +244,7 @@ test("discovers OAuth, challenges missing or invalid credentials and rejects oth
   assert.equal(authServer.authorization_response_iss_parameter_supported, true);
   assert.deepEqual(authServer.code_challenge_methods_supported, ["S256"]);
   assert.deepEqual(authServer.token_endpoint_auth_methods_supported, ["none"]);
+  assert.deepEqual(authServer.grant_types_supported, ["authorization_code", "refresh_token"]);
   assert.equal((await handlers.mcp(new Request(resource, { headers: {
     authorization: `Bearer ${accounts.get("alice").idToken}`,
   } }))).status, 401);
@@ -234,6 +281,9 @@ test("binds consent, issuer, resource, client, redirect and PKCE and consumes ea
   assert.equal((await handlers.completeConsent(consentRequest(flow, cookie, {
     decision: "approve", idToken: forgedIdentity,
   }))).status, 401);
+  assert.equal((await handlers.completeConsent(consentRequest(flow, cookie, {
+    decision: "approve", idToken: accounts.get("alice").idToken, firebaseRefreshToken: accounts.get("bob").refreshToken,
+  }))).status, 401);
   const denied = await handlers.completeConsent(consentRequest(flow, cookie, { decision: "deny" }));
   const errorCallback = new URL((await denied.json()).redirectTo);
   assert.equal(errorCallback.searchParams.get("error"), "access_denied");
@@ -245,7 +295,7 @@ test("binds consent, issuer, resource, client, redirect and PKCE and consumes ea
     [{ client_id: "inspector" }, "invalid_grant"],
     [{ redirect_uri: `${redirectUri}?other=true` }, "invalid_grant"],
     [{ code_verifier: "b".repeat(43) }, "invalid_grant"],
-    [{ grant_type: "refresh_token" }, "unsupported_grant_type"],
+    [{ grant_type: "client_credentials" }, "unsupported_grant_type"],
   ]) {
     const response = await exchange(code, params);
     assert.equal(response.status, 400);
@@ -286,6 +336,59 @@ test("checks expiry, audience, integrity and active Firebase identity", async (t
   accounts.get("alice").enabled = true;
   advance(3301);
   assert.equal((await check(access)).status, 401);
+});
+
+test("automatically renews after the Firebase ID token expires and preserves the original user and scopes", async (t) => {
+  const { handlers, options, tokensFor, refresh, advance, events, accounts } = setup(t);
+  const tokens = await tokensFor("alice", { scope: "profectus:read" });
+  const bearer = (token) => handlers.mcp(new Request(resource, {
+    headers: { authorization: `Bearer ${token}` },
+  }));
+  assert.equal((await bearer(tokens.refresh_token)).status, 401);
+  advance(3700);
+  assert.equal((await bearer(tokens.access_token)).status, 401);
+  assert.equal((await refresh(tokens.refresh_token, { client_id: "inspector" })).status, 400);
+  assert.equal((await refresh(tokens.refresh_token, { resource: "https://other.example/mcp" })).status, 400);
+  assert.equal((await refresh(tokens.refresh_token, { scope: "profectus:write" })).status, 400);
+
+  const instance = createRemoteHandlers(options);
+  const responses = await Promise.all([
+    refresh(tokens.refresh_token, {}, instance),
+    refresh(tokens.refresh_token),
+  ]);
+  assert.deepEqual(responses.map((response) => response.status).sort(), [200, 503]);
+  const renewed = await responses.find((response) => response.ok).json();
+  assert.notEqual(renewed.refresh_token, tokens.refresh_token);
+  assert.equal(renewed.scope, "profectus:read");
+  assert(!JSON.stringify(renewed).includes(accounts.get("alice").refreshToken));
+
+  const alice = await connect(t, handlers, renewed.access_token);
+  const result = await alice.callTool({ name: "get_brief", arguments: { date, uid: "bob" } });
+  assert.equal(readResult(result).uid, "alice");
+  assert.equal((await refresh(tokens.refresh_token)).status, 400);
+  assert.equal((await refresh(renewed.refresh_token)).status, 400);
+  assert.equal((await bearer(renewed.access_token)).status, 401);
+  assert(events.some((entry) => entry.reason === "token_reuse"));
+  assert(!JSON.stringify(events).includes(renewed.refresh_token));
+});
+
+test("ends grants after inactivity, the maximum lifetime, or Firebase revocation", async (t) => {
+  const { tokensFor, refresh, advance, accounts } = setup(t);
+  const idle = await tokensFor("bob");
+  let active = await tokensFor("alice");
+  const day = 86400;
+  for (let i = 0; i < 4; i++) {
+    advance(89 * day);
+    const response = await refresh(active.refresh_token);
+    assert.equal(response.status, 200);
+    active = await response.json();
+  }
+  assert.equal((await refresh(idle.refresh_token)).status, 400);
+  accounts.get("alice").enabled = false;
+  assert.equal((await refresh(active.refresh_token)).status, 400);
+  accounts.get("alice").enabled = true;
+  advance(10 * day);
+  assert.equal((await refresh(active.refresh_token)).status, 400);
 });
 
 test("lists annotated tools and isolates concurrent brief and quest calls by verified identity", async (t) => {

@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { verifyFirebaseSession } from "./firebase-identity.js";
+import { refreshFirebaseSession, verifyFirebaseSession } from "./firebase-identity.js";
 import { consumeAuthorizationCode } from "./firebase.js";
 import { writeOAuthDiagnostic } from "./oauth-diagnostics.js";
+import { createRefreshGrant, readRefreshGrant, updateRefreshGrant } from "./refresh-grants.js";
 import { READ_SCOPE, WRITE_SCOPE } from "./server.js";
 
 const CHATGPT_CLIENT_ID = "https://chatgpt.com/oauth/client.json";
@@ -13,6 +14,8 @@ const FLOW_ID = /^[A-Za-z0-9_-]{32}$/;
 const FLOW_LIFETIME = 600;
 const CODE_LIFETIME = 120;
 const ACCESS_LIFETIME = 3300;
+const IDLE_LIFETIME = 90 * 86400;
+const GRANT_LIFETIME = 365 * 86400;
 const NO_STORE = { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
 const CONSENT_EVENTS = new Set([
   "google_sign_in_started", "google_sign_in_failed", "google_sign_in_completed",
@@ -59,9 +62,8 @@ export function createOAuth({
     diagnostic({ stage, outcome, reason, trace });
   }
 
-  // Log only a short, non-redeemable correlation ID and server-controlled labels.
-  function flowHash(flow) {
-    return createHash("sha256").update(flow).digest("hex");
+  function hash(value) {
+    return createHash("sha256").update(value).digest("hex");
   }
 
   function seal(purpose, claims) {
@@ -146,7 +148,7 @@ export function createOAuth({
       const consent = readFlow(request, flow);
       log("consent_details", consent ? "served" : "rejected",
         consent ? undefined : "missing_or_invalid_flow_cookie",
-        FLOW_ID.test(flow) ? flowHash(flow).slice(0, 16) : undefined);
+        FLOW_ID.test(flow) ? hash(flow).slice(0, 16) : undefined);
       return consent ? json({ clientName: consent.clientName, scopes: consent.scopes })
         : oauthError("invalid_request");
     }
@@ -197,7 +199,7 @@ export function createOAuth({
       flow: flowId, clientId, clientName: client.name, redirectUri, state, codeChallenge,
       scopes, exp: now() + FLOW_LIFETIME,
     });
-    log("authorization", "redirected_to_consent", undefined, flowHash(flowId).slice(0, 16));
+    log("authorization", "redirected_to_consent", undefined, hash(flowId).slice(0, 16));
     return redirect(`${issuer}/oauth/consent?flow=${flowId}`, {
       "Set-Cookie": flowCookie(flowId, consent, FLOW_LIFETIME),
     });
@@ -218,7 +220,7 @@ export function createOAuth({
       log("consent", "rejected", "missing_or_invalid_flow_cookie");
       return oauthError("invalid_request");
     }
-    const id = flowHash(consent.flow);
+    const id = hash(consent.flow);
     const trace = id.slice(0, 16);
     if (body.event !== undefined) {
       if (!CONSENT_EVENTS.has(body.event)) return oauthError("invalid_request");
@@ -233,25 +235,29 @@ export function createOAuth({
     let result = { error: "access_denied" };
     log("consent", body.decision === "approve" ? "approval_received" : "denied", undefined, trace);
     if (body.decision === "approve") {
-      let session;
+      let session, renewable;
       try {
-        session = await verifyFirebaseSession(body.idToken, firebaseConfig, now());
+        [session, renewable] = await Promise.all([
+          verifyFirebaseSession(body.idToken, firebaseConfig, now()),
+          refreshFirebaseSession(body.firebaseRefreshToken, firebaseConfig, now()),
+        ]);
       } catch {
         log("firebase_identity", "failed", "lookup_unavailable", trace);
         return oauthError("temporarily_unavailable", 503);
       }
-      if (!session) {
+      if (!session || !renewable || renewable.uid !== session.uid || renewable.authTime !== session.authTime) {
         log("firebase_identity", "rejected", "invalid_firebase_session", trace);
         return oauthError("invalid_token", 401);
       }
       log("firebase_identity", "validated", undefined, trace);
       const { clientId, redirectUri, codeChallenge, scopes } = consent;
-      const exp = Math.min(now() + CODE_LIFETIME, session.expiresAt);
+      const exp = Math.min(now() + CODE_LIFETIME, renewable.expiresAt);
       result = {
         code: seal("code", {
-          clientId, redirectUri, codeChallenge, scopes, idToken: session.idToken,
+          clientId, redirectUri, codeChallenge, scopes, idToken: renewable.idToken,
           uid: session.uid, id,
-          firebaseExp: session.expiresAt, exp,
+          firebaseExp: renewable.expiresAt, exp,
+          authTime: session.authTime, firebaseRefreshToken: renewable.firebaseRefreshToken,
         }),
       };
     }
@@ -259,6 +265,78 @@ export function createOAuth({
     return json({ redirectTo: authorizationResponse(consent, result) }, 200, {
       "Set-Cookie": flowCookie(consent.flow, "", 0),
     });
+  }
+
+  function tokenResponse(session, scopes, trace, grant) {
+    const issuedAt = now();
+    const exp = Math.min(issuedAt + ACCESS_LIFETIME, session.expiresAt, grant?.exp ?? Infinity);
+    if (exp <= issuedAt) return oauthError("invalid_grant");
+    const access = { idToken: session.idToken, uid: session.uid, scopes, exp, trace, grantId: grant?.id };
+    return json({
+      access_token: seal("access", access),
+      ...(grant && { refresh_token: seal("refresh", grant) }),
+      token_type: "Bearer",
+      expires_in: exp - issuedAt,
+      scope: scopes.join(" "),
+    }, 200, { Pragma: "no-cache" });
+  }
+
+  function nextGrant(previous, firebaseRefreshToken) {
+    const generation = randomBytes(32).toString("base64url");
+    return {
+      ...previous, generation, firebaseRefreshToken,
+      exp: Math.min(now() + IDLE_LIFETIME, previous.deadline),
+    };
+  }
+
+  function grantRecord(grant) {
+    return { generationHash: hash(grant.generation), expiresAt: grant.exp, revoked: false };
+  }
+
+  async function refresh(body) {
+    const grant = unseal("refresh", formValue(body, "refresh_token"));
+    if (!grant || grant.clientId !== formValue(body, "client_id")) {
+      log("token_refresh", "rejected", "invalid_grant");
+      return oauthError("invalid_grant");
+    }
+    const trace = grant.id.slice(0, 16);
+    const requestedResource = formValue(body, "resource");
+    if (body.has("resource") && requestedResource !== resource) return oauthError("invalid_target");
+    const scope = formValue(body, "scope");
+    const scopes = scope ? [...new Set(scope.split(" "))] : grant.scopes;
+    if (body.getAll("scope").length > 1 || !scopes.every((value) => grant.scopes.includes(value))) {
+      return oauthError("invalid_scope");
+    }
+
+    try {
+      const session = await refreshFirebaseSession(grant.firebaseRefreshToken, firebaseConfig, now());
+      if (!session || session.uid !== grant.uid || session.authTime !== grant.authTime) {
+        log("token_refresh", "rejected", "firebase_session_invalid", trace);
+        return oauthError("invalid_grant");
+      }
+      const current = await readRefreshGrant(session, grant.id);
+      if (!current || current.revoked || current.expiresAt <= now() || grant.exp <= now()) {
+        log("token_refresh", "rejected", "grant_inactive", trace);
+        return oauthError("invalid_grant");
+      }
+      if (current.generationHash !== hash(grant.generation)) {
+        // A previous token was reused. Revoke the latest grant using a conditional write.
+        const revoked = await updateRefreshGrant(session, grant.id, { ...current, revoked: true }, current.updateTime);
+        log("token_refresh", "rejected", revoked ? "token_reuse" : "concurrent_update", trace);
+        return revoked ? oauthError("invalid_grant") : oauthError("temporarily_unavailable", 503);
+      }
+      const next = nextGrant({ ...grant, scopes }, session.firebaseRefreshToken);
+      const updated = await updateRefreshGrant(session, grant.id, grantRecord(next), current.updateTime);
+      if (!updated) {
+        log("token_refresh", "rejected", "concurrent_update", trace);
+        return oauthError("temporarily_unavailable", 503);
+      }
+      log("token_refresh", "rotated", undefined, trace);
+      return tokenResponse(session, scopes, trace, next);
+    } catch {
+      log("token_refresh", "failed", "renewal_unavailable", trace);
+      return oauthError("temporarily_unavailable", 503);
+    }
   }
 
   async function exchange(request) {
@@ -271,10 +349,12 @@ export function createOAuth({
       return reject("invalid_request", "invalid_content_type");
     }
     const body = new URLSearchParams(await request.text());
-    if (formValue(body, "grant_type") !== "authorization_code") return reject("unsupported_grant_type");
     if (request.headers.has("authorization") || body.has("client_secret") || body.has("client_assertion")) {
       return reject("invalid_client", "unsupported_client_authentication");
     }
+    const grantType = formValue(body, "grant_type");
+    if (grantType === "refresh_token") return refresh(body);
+    if (grantType !== "authorization_code") return reject("unsupported_grant_type");
     if (formValue(body, "resource") !== resource) return reject("invalid_target");
 
     const code = unseal("code", formValue(body, "code"));
@@ -290,7 +370,7 @@ export function createOAuth({
     }
 
     const { idToken, uid, id, scopes } = code;
-    const session = { projectId: firebaseConfig.projectId, idToken, uid };
+    const session = { projectId: firebaseConfig.projectId, idToken, uid, expiresAt: code.firebaseExp };
     const redemption = await consumeAuthorizationCode(session, id, code.exp + 300).catch(() => "unavailable");
     if (redemption === "already_used") return reject("invalid_grant", "code_already_used", trace);
     if (redemption !== "created") {
@@ -298,16 +378,19 @@ export function createOAuth({
       return reject("temporarily_unavailable", reason, trace, 503);
     }
 
-    const issuedAt = now();
-    const exp = Math.min(issuedAt + ACCESS_LIFETIME, code.firebaseExp);
-    if (code.exp <= issuedAt || exp <= issuedAt) return reject("invalid_grant", "expired_during_exchange", trace);
+    if (code.exp <= now()) return reject("invalid_grant", "expired_during_exchange", trace);
+    let grant;
+    if (code.firebaseRefreshToken) {
+      grant = nextGrant({ id, uid, authTime: code.authTime, clientId: code.clientId, scopes,
+        deadline: now() + GRANT_LIFETIME }, code.firebaseRefreshToken);
+      try {
+        await createRefreshGrant(session, id, grantRecord(grant));
+      } catch {
+        return reject("temporarily_unavailable", "firestore_grant_unavailable", trace, 503);
+      }
+    }
     log("token_exchange", "access_token_issued", undefined, trace);
-    return json({
-      access_token: seal("access", { idToken, uid, scopes, exp, trace }),
-      token_type: "Bearer",
-      expires_in: exp - issuedAt,
-      scope: scopes.join(" "),
-    }, 200, { Pragma: "no-cache" });
+    return tokenResponse(session, scopes, trace, grant);
   }
 
   async function authenticate(header) {
@@ -315,7 +398,12 @@ export function createOAuth({
     const access = unseal("access", token);
     if (!access) return null;
     const session = await verifyFirebaseSession(access.idToken, firebaseConfig, now());
-    return session?.uid === access.uid ? { ...session, scopes: access.scopes, trace: access.trace } : null;
+    if (session?.uid !== access.uid) return null;
+    if (access.grantId) {
+      const grant = await readRefreshGrant(session, access.grantId);
+      if (!grant || grant.revoked || grant.expiresAt <= now()) return null;
+    }
+    return { ...session, scopes: access.scopes, trace: access.trace };
   }
 
   return {
@@ -335,7 +423,7 @@ export function createOAuth({
         token_endpoint: `${issuer}/oauth/token`,
         scopes_supported: SCOPES,
         response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none"],
         client_id_metadata_document_supported: true,
